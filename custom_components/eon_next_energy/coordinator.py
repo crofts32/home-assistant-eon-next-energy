@@ -247,6 +247,9 @@ class EonNextCoordinator(DataUpdateCoordinator[EonCoordinatorData]):
                 fill_from,
                 fill_to,
             )
+            # Only write closed hours: a reading for the current hour would be
+            # stored as a partial hour.
+            hourly = [item for item in hourly if item.start <= fill_to]
             _LOGGER.debug(
                 "E.ON %s %s: %d readings, %d hours written (%d with no readings)",
                 meter.fuel,

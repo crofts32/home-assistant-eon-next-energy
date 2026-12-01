@@ -133,3 +133,26 @@ class RewriteWindowTests(IsolatedAsyncioTestCase):
         self.assertTrue(charged)
         for r in charged:
             self.assertEqual(r['start'].astimezone(calculations.LONDON).hour, 0)
+
+
+
+class ClosedHourTests(IsolatedAsyncioTestCase):
+    async def test_current_hour_is_not_written(self):
+        from datetime import datetime as real_datetime
+        now = real_datetime.now(UTC)
+        hour = now.replace(minute=0, second=0, microsecond=0)
+        readings = [
+            api.EonInterval(hour - timedelta(minutes=60), hour - timedelta(minutes=30), Decimal("1")),
+            api.EonInterval(hour - timedelta(minutes=30), hour, Decimal("1")),
+            api.EonInterval(hour, hour + timedelta(minutes=30), Decimal("1")),   # current hour
+        ]
+        writes=[]
+        namespace['async_add_external_statistics']=lambda hass, metadata, data: writes.append((metadata, data))
+        owner=SimpleNamespace(hass=None, _last_statistic=AsyncMock(return_value=(None, None)),
+            _sum_before=AsyncMock(return_value=0.0), _setting=lambda k, d: d,
+            client=SimpleNamespace(async_get_consumption=AsyncMock(return_value=readings)))
+        tariff=calculations.Tariff(*map(Decimal, ['0.25','0.25','0.47','0.08','0.28']))
+        await namespace['_import_meter'](owner, api.EonMeter('A','M','electricity','kWh'),1,tariff)
+        starts = [row['start'] for row in writes[0][1]]
+        self.assertNotIn(hour, starts)
+        self.assertIn(hour - timedelta(hours=1), starts)

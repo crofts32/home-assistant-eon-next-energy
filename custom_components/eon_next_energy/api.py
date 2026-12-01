@@ -9,6 +9,7 @@ from collections import Counter
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import logging
+from zoneinfo import ZoneInfo
 import json
 from typing import Any
 
@@ -28,6 +29,9 @@ _LOGGER = logging.getLogger(__name__)
 # serves some readings twice and skips others. Extra passes recover most of
 # them; daily totals (one page, so complete) fill whatever is still missing.
 HALF_HOUR_PASSES = 3
+# Daily totals exceed one 100-row page beyond ~100 days of history, and are
+# paged in the same unstable order, so they get extra passes too.
+DAILY_PASSES = 5
 
 
 class EonNextError(Exception):
@@ -174,19 +178,48 @@ def _parse_datetime(value: str) -> datetime:
     return parsed
 
 
+HALF_HOUR = timedelta(minutes=30)
+
+
+def _floor_half_hour(value: datetime) -> datetime:
+    value = value.astimezone(UTC)
+    return value.replace(minute=0 if value.minute < 30 else 30, second=0, microsecond=0)
+
+
+def covered_half_hours(intervals: list["EonInterval"]) -> set[datetime]:
+    """Half-hour slots touched by any reading, using each reading's full span."""
+    covered: set[datetime] = set()
+    for item in intervals:
+        end = item.end.astimezone(UTC)
+        slot = _floor_half_hour(item.start)
+        while slot < end:
+            covered.add(slot)
+            slot += HALF_HOUR
+    return covered
+
+
 def missing_half_hours(intervals: list["EonInterval"], start: datetime) -> list[datetime]:
-    """Half-hour slots between start and the newest reading with no reading."""
+    """Half-hour slots between start and the end of the newest reading that no reading covers."""
     if not intervals:
         return []
-    starts = {item.start.astimezone(UTC) for item in intervals}
-    slot = start.astimezone(UTC)
-    last = max(item.start for item in intervals).astimezone(UTC)
+    covered = covered_half_hours(intervals)
+    slot = _floor_half_hour(start)
+    end = max(item.end for item in intervals).astimezone(UTC)
     missing: list[datetime] = []
-    while slot <= last:
-        if slot not in starts:
+    while slot < end:
+        if slot not in covered:
             missing.append(slot)
-        slot += timedelta(minutes=30)
+        slot += HALF_HOUR
     return missing
+
+
+def _value_within(item: "EonInterval", start: datetime, end: datetime) -> Decimal:
+    """Portion of a reading that falls inside [start, end), by time overlap."""
+    total = (item.end - item.start).total_seconds()
+    overlap = (min(item.end, end) - max(item.start, start)).total_seconds()
+    if total <= 0 or overlap <= 0:
+        return Decimal("0")
+    return item.value * Decimal(str(overlap)) / Decimal(str(total))
 
 
 def fill_from_daily_totals(
@@ -194,39 +227,66 @@ def fill_from_daily_totals(
     daily: list["EonInterval"],
     start: datetime,
 ) -> tuple[list["EonInterval"], Decimal]:
-    """Spread each day's unserved usage evenly over its missing half-hours.
+    """Spread each day's unserved usage evenly over its uncovered half-hours.
 
-    Only slots between ``start`` and the newest half-hour reading are filled,
-    and only when E.ON's daily total exceeds the half-hours received for it.
+    A day is treated as complete when a later daily bucket exists, so gaps at
+    the end of a finished day (or a finished day with no half-hours at all)
+    are filled. The newest day may still be accumulating, so it is only filled
+    up to the end of the newest half-hour reading. Received readings are
+    apportioned to days by time overlap, so a reading crossing midnight is
+    never counted twice, and slots inside a received reading's span are never
+    treated as missing. Days that begin before ``start`` are skipped.
     """
     if not intervals or not daily:
         return [], Decimal("0")
-    missing = missing_half_hours(intervals, start)
-    if not missing:
-        return [], Decimal("0")
-    received: dict[datetime, Decimal] = {}
-    for item in intervals:
-        received[item.start.astimezone(UTC)] = item.value
+    covered = covered_half_hours(intervals)
+    latest_end = max(item.end for item in intervals).astimezone(UTC)
+    window_start = start.astimezone(UTC)
+    ordered = sorted(daily, key=lambda item: item.start)
     filled: list[EonInterval] = []
     added = Decimal("0")
-    for day in daily:
+    for index, day in enumerate(ordered):
         day_start = day.start.astimezone(UTC)
         day_end = day.end.astimezone(UTC)
-        day_missing = [slot for slot in missing if day_start <= slot < day_end]
-        if not day_missing:
+        if day_start < window_start or day_end <= day_start:
             continue
-        got = sum(
-            (value for slot, value in received.items() if day_start <= slot < day_end),
+        horizon = day_end if index < len(ordered) - 1 else min(day_end, latest_end)
+        slots: list[datetime] = []
+        slot = day_start
+        while slot < horizon:
+            if slot not in covered:
+                slots.append(slot)
+            slot += HALF_HOUR
+        if not slots:
+            continue
+        received = sum(
+            (_value_within(item, day_start, day_end) for item in intervals),
             Decimal("0"),
         )
-        shortfall = day.value - got
+        shortfall = day.value - received
         if shortfall <= 0:
             continue
-        share = shortfall / len(day_missing)
-        for slot in day_missing:
-            filled.append(EonInterval(slot, slot + timedelta(minutes=30), share))
+        share = shortfall / len(slots)
+        for slot in slots:
+            filled.append(EonInterval(slot, slot + HALF_HOUR, share))
         added += shortfall
     return filled, added
+
+
+def missing_days(daily: list["EonInterval"], start: datetime) -> list[datetime]:
+    """Local days between start and the newest daily bucket with no bucket."""
+    if not daily:
+        return []
+    london = ZoneInfo("Europe/London")
+    have = {item.start.astimezone(london).date() for item in daily}
+    day = start.astimezone(london).date()
+    last = max(item.start for item in daily).astimezone(london).date()
+    missing: list[datetime] = []
+    while day <= last:
+        if day not in have:
+            missing.append(datetime(day.year, day.month, day.day, tzinfo=london))
+        day += timedelta(days=1)
+    return missing
 
 
 def summarise_coverage(
@@ -327,19 +387,19 @@ class EonNextClient:
                 timeout=ClientTimeout(total=30),
             ) as response:
                 if response.status == 400:
+                    # Log only Kraken error codes: validation messages can echo
+                    # submitted values such as tokens or account numbers.
                     try:
                         detail = await response.json()
-                        messages = [
-                            str(item.get("message", ""))[:200]
-                            for item in (detail.get("errors") or [])
-                            if isinstance(item, dict)
-                        ]
                     except Exception:  # noqa: BLE001 - diagnostics only
-                        messages = ["(no readable error body)"]
+                        detail = None
+                    codes = _graphql_error_codes(
+                        detail.get("errors") if isinstance(detail, dict) else None
+                    )
                     _LOGGER.warning(
-                        "E.ON %s returned HTTP 400: %s",
+                        "E.ON %s returned HTTP 400 (error codes: %s)",
                         operation,
-                        "; ".join(messages) or "(no error messages)",
+                        ", ".join(sorted(codes)) or "none",
                     )
                 response.raise_for_status()
                 body = await response.json()
@@ -550,10 +610,20 @@ class EonNextClient:
         intervals = [item for item in intervals if item.end > item.start]
 
         daily: list[EonInterval] = []
+        day_stats = {"pages": 0, "duplicates": 0}
         try:
-            daily = await self._fetch_window(
-                meter, start, None, set(), {"pages": 0, "duplicates": 0}, grouping="DAY"
-            )
+            day_seen: set[tuple[datetime, datetime]] = set()
+            for _ in range(DAILY_PASSES):
+                daily.extend(
+                    await self._fetch_window(meter, start, None, day_seen, day_stats, grouping="DAY")
+                )
+                if not missing_days(daily, start):
+                    break
+            if missing_days(daily, start):
+                _LOGGER.debug(
+                    "E.ON %s: %d days still without a daily total after %d passes",
+                    meter.fuel, len(missing_days(daily, start)), DAILY_PASSES,
+                )
         except EonNextApiError as err:
             _LOGGER.warning(
                 "E.ON %s: daily totals unavailable (%s); missing half-hours stay empty",

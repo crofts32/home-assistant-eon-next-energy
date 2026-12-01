@@ -322,6 +322,12 @@ class FakeKraken:
 
 
 class DownloadTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from unittest.mock import patch, AsyncMock
+        patcher = patch.object(api.asyncio, "sleep", AsyncMock())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def setup(self, **kwargs):
         from datetime import UTC, datetime, timedelta
         from decimal import Decimal
@@ -400,3 +406,94 @@ class DownloadTests(unittest.IsolatedAsyncioTestCase):
         summary = api.summarise_coverage(items, t0)
         self.assertEqual(summary["missing_slots"], 2)
         self.assertEqual(summary["missing_ranges"], ["01 Nov 01:00-02:00"])
+
+
+
+class ReviewFixTests(unittest.IsolatedAsyncioTestCase):
+    """Regression tests for the Copilot review on PR #2."""
+
+    def half(self, t0, i, v="1", minutes=30):
+        from datetime import timedelta
+        from decimal import Decimal
+        return api.EonInterval(t0 + timedelta(minutes=30 * i), t0 + timedelta(minutes=30 * i + minutes), Decimal(v))
+
+    def day(self, t0, n, v):
+        from datetime import timedelta
+        from decimal import Decimal
+        return api.EonInterval(t0 + timedelta(days=n), t0 + timedelta(days=n + 1), Decimal(v))
+
+    async def test_http_400_logs_error_codes_not_messages(self):
+        secret = "refresh-token-SECRET-123"
+        body = {"errors": [{"message": f"Variable '$refreshToken' got invalid value '{secret}'",
+                            "extensions": {"errorCode": "KT-CT-1139"}}]}
+        client = api.EonNextClient(FakeSession([FakeResponse(400, body)]), "refresh")
+        client._access_token = "access"
+        with self.assertLogs(api._LOGGER, level="WARNING") as logs:
+            with self.assertRaises(api.EonNextApiError):
+                await client._request("Consumption", "query {}", {"accountNumber": "A-123"})
+        text = "\n".join(logs.output)
+        self.assertIn("KT-CT-1139", text)
+        self.assertNotIn(secret, text)
+        self.assertNotIn("A-123", text)
+
+    def test_trailing_gap_in_completed_day_is_filled(self):
+        from datetime import UTC, datetime
+        t0 = datetime(2026, 11, 10, tzinfo=UTC)          # GMT, so UTC days == local days
+        received = [self.half(t0, i) for i in range(47)]  # 23:30 missing
+        received += [self.half(t0, 48 + i) for i in range(10)]
+        daily = [self.day(t0, 0, "48"), self.day(t0, 1, "10")]
+        filled, added = api.fill_from_daily_totals(received, daily, t0)
+        self.assertEqual([f.start for f in filled], [self.half(t0, 47).start])
+        self.assertEqual(added, 1)
+
+    def test_whole_completed_day_without_half_hours_is_filled(self):
+        from datetime import UTC, datetime
+        t0 = datetime(2026, 11, 10, tzinfo=UTC)
+        received = [self.half(t0, i) for i in range(48)] + [self.half(t0, 96 + i) for i in range(4)]
+        daily = [self.day(t0, 0, "48"), self.day(t0, 1, "24"), self.day(t0, 2, "4")]
+        filled, added = api.fill_from_daily_totals(received, daily, t0)
+        self.assertEqual(len(filled), 48)
+        self.assertEqual(added, 24)
+
+    def test_newest_day_is_not_filled_past_the_newest_reading(self):
+        from datetime import UTC, datetime
+        t0 = datetime(2026, 11, 10, tzinfo=UTC)
+        received = [self.half(t0, 0), self.half(t0, 3)]   # slots 1,2 missing; day still open
+        filled, added = api.fill_from_daily_totals(received, [self.day(t0, 0, "5")], t0)
+        self.assertEqual(len(filled), 2)
+        self.assertTrue(all(f.end <= received[-1].end for f in filled))
+
+    def test_reading_spanning_midnight_is_not_double_counted(self):
+        from datetime import UTC, datetime
+        t0 = datetime(2026, 11, 10, tzinfo=UTC)
+        received = [self.half(t0, i, "1") for i in range(47)]
+        received.append(self.half(t0, 47, "2", minutes=60))   # 23:30-00:30, 1 per half-hour
+        received += [self.half(t0, 49 + i, "1") for i in range(10)]
+        daily = [self.day(t0, 0, "48"), self.day(t0, 1, "11")]
+        filled, added = api.fill_from_daily_totals(received, daily, t0)
+        self.assertEqual(filled, [])     # 00:00 is covered by the spanning reading
+        self.assertEqual(added, 0)
+
+    async def test_daily_totals_beyond_one_page_are_all_recovered(self):
+        from datetime import UTC, datetime, timedelta
+        from unittest.mock import patch, AsyncMock
+        from zoneinfo import ZoneInfo
+        london = ZoneInfo("Europe/London")
+        start = datetime(2026, 6, 1, tzinfo=london).astimezone(UTC)   # local midnight, as the integration uses
+        slots = [start + timedelta(minutes=30 * i) for i in range(150 * 48)]
+        fake = FakeKraken(slots)
+        client = api.EonNextClient(fake, "refresh")
+        client._access_token = "access"
+        meter = api.EonMeter("A", "M", "electricity", "kWh")
+        with patch.object(api.asyncio, "sleep", AsyncMock()):
+            result = await client.async_get_consumption(meter, start)
+        day_queries = [q for q in fake.queries if "grouping: DAY" in q["query"]]
+        self.assertGreater(len(day_queries), 2)   # more than one page, more than one pass
+        got = sorted(r.start for r in result)
+        self.assertEqual(len(got), len(set(got)))
+        # Every completed day is whole; only the newest (still open) day may
+        # lack half-hours after the newest reading received.
+        last_local_day = slots[-1].astimezone(london).date()
+        complete = [x for x in slots if x.astimezone(london).date() < last_local_day]
+        self.assertTrue(set(complete) <= set(got))
+        self.assertEqual(sum(1 for x in got if x not in set(slots)), 0)
