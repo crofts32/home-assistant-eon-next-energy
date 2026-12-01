@@ -34,7 +34,7 @@ from .api import (
     EonNextClient,
     EonNextConnectionError,
 )
-from .calculations import LONDON, Tariff, aggregate_complete_hours, gas_kwh_from_volume
+from .calculations import LONDON, Tariff, aggregate_hours, floor_hour, gas_kwh_from_volume
 from .const import (
     AUTH_KRAKEN,
     CONF_AUTH_PROVIDER,
@@ -223,7 +223,38 @@ class EonNextCoordinator(DataUpdateCoordinator[EonCoordinatorData]):
         intervals = await self.client.async_get_consumption(meter, start)
         if estimated:
             intervals = [replace(item, value=gas_kwh_from_volume(item.value, calorific_value)) for item in intervals]
-        hourly = aggregate_complete_hours(intervals, meter.fuel, tariff, "kWh" if estimated else meter.unit)
+
+        hourly = []
+        if intervals:
+            # Write every hour from the start of the rewrite window (or the first
+            # reading, on a first import) up to the newest reading or the newest
+            # hour already stored, whichever is later. Hours with no readings get
+            # a zero row, which overwrites anything a previous import left there
+            # and keeps the cumulative sum continuous and monotonic.
+            prior_starts = [item[0] for item in required if item[0]]
+            first_hour = floor_hour(min(item.start for item in intervals))
+            last_hour = floor_hour(
+                max(item.end for item in intervals) - timedelta(microseconds=1)
+            )
+            fill_from = start if prior_starts else first_hour
+            fill_to = max([last_hour, *prior_starts])
+            fill_to = min(fill_to, floor_hour(datetime.now(UTC)) - timedelta(hours=1))
+            hourly = aggregate_hours(
+                intervals,
+                meter.fuel,
+                tariff,
+                "kWh" if estimated else meter.unit,
+                fill_from,
+                fill_to,
+            )
+            _LOGGER.debug(
+                "E.ON %s %s: %d readings, %d hours written (%d with no readings)",
+                meter.fuel,
+                ordinal,
+                len(intervals),
+                len(hourly),
+                sum(1 for item in hourly if not item.consumption),
+            )
 
         consumption_stats: list[StatisticData] = []
         cost_stats: list[StatisticData] = []

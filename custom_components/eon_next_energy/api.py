@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import base64
 from dataclasses import dataclass
-from datetime import datetime
+from collections import Counter
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import logging
 import json
@@ -22,6 +23,11 @@ from aiohttp import (
 from .const import API_URL, AUTH_AUTH0, AUTH_KRAKEN, AUTH0_CLIENT_ID, AUTH0_TOKEN_URL
 
 _LOGGER = logging.getLogger(__name__)
+
+# E.ON returns consumption in no stable order, so paging through half-hours
+# serves some readings twice and skips others. Extra passes recover most of
+# them; daily totals (one page, so complete) fill whatever is still missing.
+HALF_HOUR_PASSES = 3
 
 
 class EonNextError(Exception):
@@ -105,7 +111,7 @@ query Meters($accountNumber: String!) {
 """
 
 
-def _consumption_query(fuel: str) -> str:
+def _consumption_query(fuel: str, grouping: str = "HALF_HOUR") -> str:
     agreements = (
         "electricityAgreements" if fuel == "electricity" else "gasAgreements"
     )
@@ -119,7 +125,7 @@ query Consumption($accountNumber: String!, $startAt: DateTime!, $after: String) 
           consumptionUnits
           consumption(
             startAt: $startAt
-            grouping: HALF_HOUR
+            grouping: {grouping}
             timezone: "Europe/London"
             first: 100
             after: $after
@@ -166,6 +172,109 @@ def _parse_datetime(value: str) -> datetime:
     if parsed.tzinfo is None:
         raise EonNextApiError("E.ON returned a timestamp without a timezone")
     return parsed
+
+
+def missing_half_hours(intervals: list["EonInterval"], start: datetime) -> list[datetime]:
+    """Half-hour slots between start and the newest reading with no reading."""
+    if not intervals:
+        return []
+    starts = {item.start.astimezone(UTC) for item in intervals}
+    slot = start.astimezone(UTC)
+    last = max(item.start for item in intervals).astimezone(UTC)
+    missing: list[datetime] = []
+    while slot <= last:
+        if slot not in starts:
+            missing.append(slot)
+        slot += timedelta(minutes=30)
+    return missing
+
+
+def fill_from_daily_totals(
+    intervals: list["EonInterval"],
+    daily: list["EonInterval"],
+    start: datetime,
+) -> tuple[list["EonInterval"], Decimal]:
+    """Spread each day's unserved usage evenly over its missing half-hours.
+
+    Only slots between ``start`` and the newest half-hour reading are filled,
+    and only when E.ON's daily total exceeds the half-hours received for it.
+    """
+    if not intervals or not daily:
+        return [], Decimal("0")
+    missing = missing_half_hours(intervals, start)
+    if not missing:
+        return [], Decimal("0")
+    received: dict[datetime, Decimal] = {}
+    for item in intervals:
+        received[item.start.astimezone(UTC)] = item.value
+    filled: list[EonInterval] = []
+    added = Decimal("0")
+    for day in daily:
+        day_start = day.start.astimezone(UTC)
+        day_end = day.end.astimezone(UTC)
+        day_missing = [slot for slot in missing if day_start <= slot < day_end]
+        if not day_missing:
+            continue
+        got = sum(
+            (value for slot, value in received.items() if day_start <= slot < day_end),
+            Decimal("0"),
+        )
+        shortfall = day.value - got
+        if shortfall <= 0:
+            continue
+        share = shortfall / len(day_missing)
+        for slot in day_missing:
+            filled.append(EonInterval(slot, slot + timedelta(minutes=30), share))
+        added += shortfall
+    return filled, added
+
+
+def summarise_coverage(
+    intervals: list["EonInterval"], start: datetime
+) -> dict[str, Any]:
+    """Describe how completely a download covers the requested period.
+
+    Returns only counts and timestamps, never account or meter identifiers.
+    """
+    if not intervals:
+        return {"readings": 0}
+    ordered = sorted(intervals, key=lambda item: item.start)
+    durations = Counter(
+        int((item.end - item.start).total_seconds() // 60) for item in ordered
+    )
+    starts = {item.start for item in ordered}
+    first = min(start, ordered[0].start)
+    last = ordered[-1].start
+    expected = 0
+    missing: list[datetime] = []
+    slot = first
+    while slot <= last:
+        expected += 1
+        if slot not in starts:
+            missing.append(slot)
+        slot += timedelta(minutes=30)
+    # Collapse missing slots into ranges for a compact log line.
+    ranges: list[str] = []
+    run_start = run_end = None
+    for slot in missing:
+        if run_end is not None and slot - run_end == timedelta(minutes=30):
+            run_end = slot
+            continue
+        if run_start is not None:
+            ranges.append(f"{run_start:%d %b %H:%M}-{run_end + timedelta(minutes=30):%H:%M}")
+        run_start = run_end = slot
+    if run_start is not None:
+        ranges.append(f"{run_start:%d %b %H:%M}-{run_end + timedelta(minutes=30):%H:%M}")
+    return {
+        "readings": len(ordered),
+        "expected_slots": expected,
+        "missing_slots": len(missing),
+        "durations_min": dict(durations),
+        "first": ordered[0].start.isoformat(),
+        "last": ordered[-1].end.isoformat(),
+        "zero_readings": sum(1 for item in ordered if not item.value),
+        "missing_ranges": ranges,
+    }
 
 
 class EonNextClient:
@@ -217,6 +326,21 @@ class EonNextClient:
                 headers=headers,
                 timeout=ClientTimeout(total=30),
             ) as response:
+                if response.status == 400:
+                    try:
+                        detail = await response.json()
+                        messages = [
+                            str(item.get("message", ""))[:200]
+                            for item in (detail.get("errors") or [])
+                            if isinstance(item, dict)
+                        ]
+                    except Exception:  # noqa: BLE001 - diagnostics only
+                        messages = ["(no readable error body)"]
+                    _LOGGER.warning(
+                        "E.ON %s returned HTTP 400: %s",
+                        operation,
+                        "; ".join(messages) or "(no error messages)",
+                    )
                 response.raise_for_status()
                 body = await response.json()
         except ContentTypeError as err:
@@ -402,7 +526,70 @@ class EonNextClient:
     async def _async_get_consumption_pages(
         self, meter: EonMeter, start: datetime
     ) -> list[EonInterval]:
-        """Fetch bounded pages for one meter."""
+        """Fetch half-hour readings, then reconcile them with daily totals.
+
+        E.ON's consumption connection has no stable ordering, so cursor
+        pagination serves some half-hours twice and never serves others, and
+        the API offers no end-time argument or page size above 100 to avoid it.
+        A few passes recover most readings. Daily totals fit on a single page
+        and are therefore complete, so any shortfall per day is spread evenly
+        over that day's missing half-hours. Daily totals then match E.ON.
+        """
+        stats = {"pages": 0, "duplicates": 0}
+        seen: set[tuple[datetime, datetime]] = set()
+        intervals: list[EonInterval] = []
+        passes = 0
+        for passes in range(1, HALF_HOUR_PASSES + 1):
+            before = len(intervals)
+            intervals.extend(await self._fetch_window(meter, start, None, seen, stats))
+            added = len(intervals) - before
+            if passes > 1 and added < max(1, before // 100):
+                break
+            if not missing_half_hours(intervals, start):
+                break
+        intervals = [item for item in intervals if item.end > item.start]
+
+        daily: list[EonInterval] = []
+        try:
+            daily = await self._fetch_window(
+                meter, start, None, set(), {"pages": 0, "duplicates": 0}, grouping="DAY"
+            )
+        except EonNextApiError as err:
+            _LOGGER.warning(
+                "E.ON %s: daily totals unavailable (%s); missing half-hours stay empty",
+                meter.fuel, err,
+            )
+        filled, added_value = fill_from_daily_totals(intervals, daily, start)
+
+        result = sorted([*intervals, *filled], key=lambda item: item.start)
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            coverage = summarise_coverage(intervals, start)
+            ranges = coverage.pop("missing_ranges", [])
+            _LOGGER.debug(
+                "E.ON %s download: %d passes, %d pages, %d duplicates, received %s",
+                meter.fuel, passes, stats["pages"], stats["duplicates"], coverage,
+            )
+            if ranges:
+                _LOGGER.debug(
+                    "E.ON %s half-hours not served (%d ranges, first 40): %s",
+                    meter.fuel, len(ranges), "; ".join(ranges[:40]),
+                )
+            _LOGGER.debug(
+                "E.ON %s: %d daily totals; filled %d missing half-hours with %s %s",
+                meter.fuel, len(daily), len(filled), round(added_value, 3), meter.unit,
+            )
+        return result
+
+    async def _fetch_window(
+        self,
+        meter: EonMeter,
+        start: datetime,
+        end: datetime | None,
+        seen: set[tuple[datetime, datetime]],
+        stats: dict[str, int],
+        grouping: str = "HALF_HOUR",
+    ) -> list[EonInterval]:
+        """Fetch all pages for one window, skipping readings already seen."""
         agreements = (
             "electricityAgreements"
             if meter.fuel == "electricity"
@@ -410,7 +597,6 @@ class EonNextClient:
         )
         cursor: str | None = None
         intervals: list[EonInterval] = []
-        seen: set[tuple[datetime, datetime]] = set()
         for page_number in range(500):
             variables: dict[str, Any] = {
                 "accountNumber": meter.account_number,
@@ -419,7 +605,9 @@ class EonNextClient:
             if cursor:
                 variables["after"] = cursor
             data = await self._request(
-                "Consumption", _consumption_query(meter.fuel), variables
+                "Consumption",
+                _consumption_query(meter.fuel, grouping),
+                variables,
             )
             connection: dict[str, Any] | None = None
             account = data.get("account") or {}
@@ -447,7 +635,10 @@ class EonNextClient:
                 if connection:
                     break
             if not connection:
-                return sorted(intervals, key=lambda item: item.start)
+                return intervals
+            stats["pages"] += 1
+            page_new = 0
+            page_starts: list[datetime] = []
 
             for edge in (connection.get("edges") or []):
                 if not isinstance(edge, dict):
@@ -462,15 +653,35 @@ class EonNextClient:
                 except (KeyError, InvalidOperation, TypeError) as err:
                     raise EonNextApiError("E.ON returned an invalid interval") from err
                 key = (interval_start, interval_end)
+                page_starts.append(interval_start)
                 if key not in seen:
                     seen.add(key)
+                    page_new += 1
                     intervals.append(EonInterval(interval_start, interval_end, value))
+                else:
+                    stats["duplicates"] += 1
 
             page_info = connection.get("pageInfo") or {}
             if not isinstance(page_info, dict):
                 raise EonNextApiError("E.ON returned invalid pagination data")
             cursor = page_info.get("endCursor")
+            if grouping == "HALF_HOUR":
+                _LOGGER.debug(
+                    "E.ON %s page %d: %d readings (%d new), %s to %s, order=%s, hasNextPage=%s",
+                    meter.fuel,
+                    page_number + 1,
+                    len(page_starts),
+                    page_new,
+                    min(page_starts).isoformat() if page_starts else "-",
+                    max(page_starts).isoformat() if page_starts else "-",
+                    (
+                        "asc" if page_starts == sorted(page_starts)
+                        else "desc" if page_starts == sorted(page_starts, reverse=True)
+                        else "mixed"
+                    ),
+                    page_info.get("hasNextPage"),
+                )
             if not page_info.get("hasNextPage") or not cursor:
-                return sorted(intervals, key=lambda item: item.start)
-            await asyncio.sleep(0.05)
+                return intervals
+            await asyncio.sleep(0.2)
         raise EonNextApiError("E.ON pagination exceeded the safety limit")

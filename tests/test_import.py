@@ -21,7 +21,7 @@ for node in source.body:
 module = ast.Module(body=[ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0), *methods], type_ignores=[])
 namespace = dict(Decimal=Decimal, datetime=datetime, time=__import__('datetime').time, timedelta=timedelta, UTC=UTC,
     LONDON=calculations.LONDON, sha256=sha256, DOMAIN='eon_next_energy', CONF_HISTORY_DAYS='history_days',
-    DEFAULT_HISTORY_DAYS=30, CONF_GAS_CALORIFIC_VALUE='gas_calorific_value', DEFAULT_GAS_CALORIFIC_VALUE=0, replace=__import__('dataclasses').replace, gas_kwh_from_volume=calculations.gas_kwh_from_volume, CORRECTION_LOOKBACK_DAYS=14, aggregate_complete_hours=calculations.aggregate_complete_hours,
+    DEFAULT_HISTORY_DAYS=30, CONF_GAS_CALORIFIC_VALUE='gas_calorific_value', DEFAULT_GAS_CALORIFIC_VALUE=0, replace=__import__('dataclasses').replace, gas_kwh_from_volume=calculations.gas_kwh_from_volume, CORRECTION_LOOKBACK_DAYS=14, aggregate_complete_hours=calculations.aggregate_complete_hours, aggregate_hours=calculations.aggregate_hours, floor_hour=calculations.floor_hour, _LOGGER=__import__('logging').getLogger('test'),
     StatisticData=dict, StatisticMetaData=dict, StatisticMeanType=SimpleNamespace(NONE=0),
     UnitOfEnergy=SimpleNamespace(KILO_WATT_HOUR='kWh'), UnitOfVolume=SimpleNamespace(CUBIC_METERS='m³'),
     EnergyConverter=SimpleNamespace(UNIT_CLASS='energy'), VolumeConverter=SimpleNamespace(UNIT_CLASS='volume'),
@@ -57,7 +57,13 @@ class ImportTests(IsolatedAsyncioTestCase):
         owner,result,writes=await self.check_import('m³','gas',prior)
         requested=owner.client.async_get_consumption.call_args.args[1]
         self.assertEqual(requested.astimezone(calculations.LONDON).date(), (prior-timedelta(days=14)).date())
-        self.assertEqual(writes[0][1][0]['sum'],10.75)
+        rows=writes[0][1]
+        # The whole 14-day window is rewritten: gap hours become zero rows that
+        # continue from the prior sum, and the real reading lands on top.
+        self.assertEqual(rows[0]['start'], requested.astimezone(UTC))
+        self.assertEqual(rows[0]['sum'],10.0)
+        self.assertEqual(rows[-1]['sum'],10.75)
+        self.assertTrue(all(b['sum']>=a['sum'] for a,b in zip(rows,rows[1:])))
 
     async def test_electricity_retains_cost_and_statistic_id(self):
         owner,result,writes=await self.check_import('kWh','electricity')
@@ -74,3 +80,56 @@ class ImportTests(IsolatedAsyncioTestCase):
         self.assertIn('_estimated_consumption',writes[0][0]['statistic_id'])
         self.assertAlmostEqual(writes[0][1][0]['sum'],8.415475)
         self.assertAlmostEqual(writes[1][1][0]['sum'],8.415475*0.0812+0.2916)
+
+
+class RewriteWindowTests(IsolatedAsyncioTestCase):
+    """Regression tests for sums going backwards after the 14-day rewrite."""
+
+    async def run_import(self, readings, prior, prior_sum, fuel='electricity', unit='kWh'):
+        writes=[]
+        namespace['async_add_external_statistics']=lambda hass, metadata, data: writes.append((metadata, data))
+        owner=SimpleNamespace(hass=None, _last_statistic=AsyncMock(return_value=(prior, prior_sum)),
+            _sum_before=AsyncMock(return_value=prior_sum), _setting=lambda k, d: d,
+            client=SimpleNamespace(async_get_consumption=AsyncMock(return_value=readings)))
+        tariff=calculations.Tariff(*map(Decimal, ['0.25551','0.25551','0.4781','0.0811','0.2853']))
+        await namespace['_import_meter'](owner, api.EonMeter('A','M',fuel,unit),1,tariff)
+        return owner, writes
+
+    def half_hours(self, start, hours, value='0.5', skip=()):
+        out=[]
+        for i in range(hours*2):
+            s=start+timedelta(minutes=30*i)
+            if i in skip:
+                continue
+            out.append(api.EonInterval(s, s+timedelta(minutes=30), Decimal(value)))
+        return out
+
+    async def test_gap_hours_are_written_so_sums_never_decrease(self):
+        prior=datetime(2026,11,20,12,tzinfo=UTC)
+        window=datetime(2026,11,6,0,tzinfo=UTC)
+        # 3 days of data with whole hours and single half-hours missing.
+        readings=self.half_hours(window, 72, skip={4,5,9,30,31,32,33,77})
+        owner, writes = await self.run_import(readings, prior, 100.0)
+        for meta, rows in writes:
+            starts=[r['start'] for r in rows]
+            self.assertEqual(starts, sorted(set(starts)))
+            self.assertTrue(all(b-a==timedelta(hours=1) for a,b in zip(starts,starts[1:])), meta['statistic_id'])
+            self.assertTrue(all(b['sum']>=a['sum'] for a,b in zip(rows,rows[1:])), meta['statistic_id'])
+        consumption=writes[0][1]
+        # Every hour up to the previously stored newest hour is rewritten.
+        self.assertEqual(consumption[0]['start'], window)
+        self.assertEqual(consumption[-1]['start'], prior)
+        # Partial hours keep the half-hour that did arrive.
+        self.assertAlmostEqual(consumption[4]['state'], 0.5)
+        self.assertAlmostEqual(consumption[-1]['sum'], 100.0 + 0.5*len(readings))
+
+    async def test_standing_charge_is_charged_at_local_midnight_each_day(self):
+        prior=datetime(2026,11,20,12,tzinfo=UTC)
+        window=datetime(2026,11,6,0,tzinfo=UTC)
+        readings=self.half_hours(window+timedelta(hours=2), 46)
+        owner, writes = await self.run_import(readings, prior, 0.0)
+        cost=writes[1][1]
+        charged=[r for r in cost if r['state'] >= 0.4781]
+        self.assertTrue(charged)
+        for r in charged:
+            self.assertEqual(r['start'].astimezone(calculations.LONDON).hour, 0)

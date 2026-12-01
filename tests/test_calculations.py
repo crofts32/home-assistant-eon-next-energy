@@ -154,5 +154,34 @@ class TariffCalculationTests(unittest.TestCase):
         self.assertEqual(len(midnight_hours), 1)
 
 
+
+class AggregateHoursTests(unittest.TestCase):
+    def setUp(self):
+        self.tariff = calculations.Tariff(*map(Decimal, ["0.069", "0.3367", "0.60", "0.0812", "0.2916"]))
+
+    def test_partial_hour_is_kept(self):
+        start = datetime(2026, 11, 10, 12, tzinfo=calculations.UTC)
+        rows = calculations.aggregate_hours(
+            [Interval(start, start + timedelta(minutes=30), Decimal("0.4"))], "electricity", self.tariff
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].consumption, Decimal("0.4"))
+
+    def test_longer_interval_is_split_across_hours(self):
+        start = datetime(2026, 11, 10, 12, 30, tzinfo=calculations.UTC)
+        rows = calculations.aggregate_hours(
+            [Interval(start, start + timedelta(hours=1), Decimal("1"))], "gas", self.tariff, "m3"
+        )
+        self.assertEqual([r.consumption for r in rows], [Decimal("0.5"), Decimal("0.5")])
+
+    def test_fill_range_adds_zero_rows(self):
+        start = datetime(2026, 11, 10, 12, tzinfo=calculations.UTC)
+        rows = calculations.aggregate_hours(
+            [Interval(start, start + timedelta(minutes=30), Decimal("1"))], "gas", self.tariff, "m3",
+            start - timedelta(hours=2), start + timedelta(hours=2),
+        )
+        self.assertEqual(len(rows), 5)
+        self.assertEqual([r.consumption for r in rows], [0, 0, Decimal("1"), 0, 0])
+
 if __name__ == "__main__":
     unittest.main()

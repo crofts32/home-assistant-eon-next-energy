@@ -97,6 +97,78 @@ def aggregate_complete_hours(
     return result
 
 
+def floor_hour(value: datetime) -> datetime:
+    """Return the start of the UTC hour containing a timestamp."""
+    return value.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+
+
+def aggregate_hours(
+    intervals: list[IntervalLike],
+    fuel: str,
+    tariff: Tariff,
+    unit: str = "kWh",
+    fill_from: datetime | None = None,
+    fill_to: datetime | None = None,
+) -> list[HourlyUsage]:
+    """Combine readings of any length into UTC hours, optionally gap-filled.
+
+    Unlike ``aggregate_complete_hours`` this keeps hours where only one of the
+    two half-hour readings has arrived, apportions readings that span more than
+    one hour, and (when ``fill_from``/``fill_to`` are given) emits a zero-usage
+    row for every hour in that range that has no readings. Writing every hour of
+    a rewrite window replaces rows left behind by earlier imports, so the
+    recorder's cumulative ``sum`` stays monotonic.
+    """
+    volume = fuel == "gas" and unit in {"m3", "m³"}
+    if not volume and unit.lower() != "kwh":
+        raise ValueError("Unsupported consumption unit")
+
+    usage: dict[datetime, Decimal] = defaultdict(Decimal)
+    energy_cost: dict[datetime, Decimal] = defaultdict(Decimal)
+    for item in intervals:
+        start = item.start.astimezone(UTC)
+        end = item.end.astimezone(UTC)
+        total = Decimal(str((end - start).total_seconds()))
+        if total <= 0:
+            continue
+        cursor = start
+        while cursor < end:
+            hour = floor_hour(cursor)
+            piece_end = min(end, hour + timedelta(hours=1))
+            share = item.value * Decimal(str((piece_end - cursor).total_seconds())) / total
+            usage[hour] += share
+            if fuel == "electricity":
+                energy_cost[hour] += share * electricity_rate_at(cursor, tariff)
+            cursor = piece_end
+
+    hours = set(usage)
+    if fill_from is not None and fill_to is not None:
+        hour = floor_hour(fill_from)
+        last = floor_hour(fill_to)
+        while hour <= last:
+            hours.add(hour)
+            hour += timedelta(hours=1)
+
+    result: list[HourlyUsage] = []
+    charged_dates: set[object] = set()
+    for hour in sorted(hours):
+        consumption = usage.get(hour, Decimal("0"))
+        local_date = hour.astimezone(LONDON).date()
+        if volume:
+            cost = None
+        elif fuel == "electricity":
+            cost = energy_cost.get(hour, Decimal("0"))
+            if local_date not in charged_dates:
+                cost += tariff.electricity_standing_charge
+        else:
+            cost = consumption * tariff.gas_rate
+            if local_date not in charged_dates:
+                cost += tariff.gas_standing_charge
+        charged_dates.add(local_date)
+        result.append(HourlyUsage(hour, consumption, cost))
+    return result
+
+
 def gas_kwh_from_volume(volume: Decimal, calorific_value: Decimal) -> Decimal:
     """Estimate gas energy using the UK metric gas-billing formula."""
     if not calorific_value.is_finite() or not Decimal("37") <= calorific_value <= Decimal("43"):
